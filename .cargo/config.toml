@@ -1,0 +1,11 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+[env]
+BORING_BSSL_PATH_wasm32_unknown_unknown = { value = "boringssl-libs", relative = true }
+BORING_BSSL_SYSROOT_wasm32_unknown_unknown = { value = "boringssl-libs/sysroot", relative = true }
+BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_unknown = "--target=wasm32-wasip1 -fvisibility=default"
+LIBCLANG_PATH = "/usr/lib/llvm-18/lib"
+
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]

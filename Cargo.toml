@@ -1,0 +1,22 @@
+[package]
+name = "rtls"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boring-sys = "5.6.1"
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+getrandom = { version = "0.3", features = ["wasm_js"] }
+brotli-decompressor = "4"
+hpack = "0.3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ruzstd = "0.7"
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
