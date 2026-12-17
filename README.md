@@ -59,14 +59,14 @@ const res = await t.request(new URL('https://example.com/'), 'GET', null,
 // res = { body: ArrayBuffer, headers: [[name,value]], status, statusText }
 ```
 
-The transport interface (`init`, `meta`, `request`, `connect`) matches BareMux so it can
+The transport interface (`init`, `meta`, `request`, `connect`) matches proxy-transports so it can
 drop into a Scramjet build. Pair it with a plugin that aligns `navigator.userAgent` /
 client hints to the same Chrome version the fingerprint targets.
 
 ## Layout
 
 - `src/lib.rs` — the Rust engine (BoringSSL config + sans-io TLS + HTTP/2)
-- `js/rtls-transport.js` — BareMux-style transport wrapper (modular)
+- `js/rtls-transport.js` — proxy-transports-style transport wrapper (modular)
 - `js/wispjs.mjs` — Wisp client (vendored)
 - `dist/` — single-file build (`rtls.all.js` + `rtls.wasm`)
 - `bundle.py` — assembles `dist/` from `pkg/` + `js/`
