@@ -2,7 +2,7 @@
 
 A browser-side TLS+HTTP/2 client that emits a real **Chrome** network fingerprint,
 compiled from Rust to WebAssembly. Built to be used as a
-[Scramjet](https://github.com/MercuryWorkshop/scramjet) / BareMux transport so that
+[Scramjet](https://github.com/MercuryWorkshop/scramjet) / [proxy-transports](https://github.com/MercuryWorkshop/proxy-transports) transport so that
 proxied requests present the same JA4 + HTTP/2 (akamai) fingerprint a stock Chrome
 does, instead of the generic fingerprint of a JS/Go/OpenSSL transport.
 
