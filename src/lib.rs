@@ -31,9 +31,38 @@ use boring_sys as bs;
 
 const TLS1_2_VERSION: u16 = 0x0303;
 const TLS1_3_VERSION: u16 = 0x0304;
-const SSL_VERIFY_NONE: c_int = 0;
+const SSL_VERIFY_PEER: c_int = 1;
 const SSL_ERROR_WANT_READ: c_int = 2;
 const SSL_ERROR_WANT_WRITE: c_int = 3;
+
+static CA_STORE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn ca_store() -> *mut bs::X509_STORE {
+    *CA_STORE.get_or_init(|| unsafe {
+        let store = bs::X509_STORE_new();
+        if store.is_null() {
+            return 0;
+        }
+        let pem: &[u8] = include_bytes!("cacert.pem");
+        let bio = bs::BIO_new_mem_buf(pem.as_ptr() as *const c_void, pem.len() as isize);
+        if !bio.is_null() {
+            loop {
+                let x = bs::PEM_read_bio_X509(
+                    bio,
+                    core::ptr::null_mut(),
+                    None,
+                    core::ptr::null_mut(),
+                );
+                if x.is_null() {
+                    break;
+                }
+                bs::X509_STORE_add_cert(store, x);
+                bs::X509_free(x);
+            }
+        }
+        store as usize
+    }) as *mut bs::X509_STORE
+}
 
 const CHROME_CIPHERS: &[u8] = b"TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA\0";
 
@@ -69,7 +98,7 @@ unsafe extern "C" fn brotli_decompress(
     1
 }
 
-fn make_chrome_ctx() -> Result<*mut bs::SSL_CTX, String> {
+fn make_chrome_ctx(ws: bool) -> Result<*mut bs::SSL_CTX, String> {
     unsafe {
         let method = bs::TLS_method();
         if method.is_null() {
@@ -81,7 +110,11 @@ fn make_chrome_ctx() -> Result<*mut bs::SSL_CTX, String> {
         }
         bs::SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
         bs::SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
-        bs::SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, None);
+        let store = ca_store();
+        if !store.is_null() {
+            bs::SSL_CTX_set1_verify_cert_store(ctx, store);
+        }
+        bs::SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, None);
         if bs::SSL_CTX_set_cipher_list(ctx, CHROME_CIPHERS.as_ptr() as *const c_char) != 1 {
             return Err("set_cipher_list failed".into());
         }
@@ -105,7 +138,7 @@ fn make_chrome_ctx() -> Result<*mut bs::SSL_CTX, String> {
         bs::SSL_CTX_enable_ocsp_stapling(ctx);
         bs::SSL_CTX_enable_signed_cert_timestamps(ctx);
         bs::SSL_CTX_add_cert_compression_alg(ctx, 2, None, Some(brotli_decompress));
-        let alpn: &[u8] = b"\x02h2\x08http/1.1";
+        let alpn: &[u8] = if ws { b"\x08http/1.1" } else { b"\x02h2\x08http/1.1" };
         if bs::SSL_CTX_set_alpn_protos(ctx, alpn.as_ptr(), alpn.len()) != 0 {
             return Err("set_alpn_protos failed".into());
         }
@@ -201,9 +234,9 @@ pub struct Conn {
 #[wasm_bindgen]
 impl Conn {
     #[wasm_bindgen(constructor)]
-    pub fn new(host: &str) -> Result<Conn, JsValue> {
+    pub fn new(host: &str, ws: bool) -> Result<Conn, JsValue> {
         unsafe {
-            let ctx = make_chrome_ctx().map_err(|e| JsValue::from_str(&e))?;
+            let ctx = make_chrome_ctx(ws).map_err(|e| JsValue::from_str(&e))?;
             let ssl = bs::SSL_new(ctx);
             if ssl.is_null() {
                 bs::SSL_CTX_free(ctx);
@@ -341,6 +374,31 @@ impl Conn {
             self.h2_init_sent = true;
         }
         1
+    }
+
+    pub fn tls_write(&mut self, data: &[u8]) -> bool {
+        self.ssl_write_all(data)
+    }
+
+    pub fn tls_read(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut buf = [0u8; 16384];
+            loop {
+                let n = bs::SSL_read(self.ssl, buf.as_mut_ptr() as *mut c_void, buf.len() as c_int);
+                if n > 0 {
+                    out.extend_from_slice(&buf[..n as usize]);
+                    continue;
+                }
+                let e = bs::SSL_get_error(self.ssl, n);
+                if e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE {
+                    break;
+                }
+                self.mark_dead(&format!("ssl_read {e}"));
+                break;
+            }
+        }
+        out
     }
 
     pub fn open_stream(
@@ -509,8 +567,27 @@ impl Conn {
                     }
                 }
                 1 | 9 => {
+                    let (hs, he) = if ftype == 1 {
+                        let mut s0 = 0usize;
+                        let mut e0 = payload.len();
+                        if flags & 0x8 != 0 && !payload.is_empty() {
+                            let pad = payload[0] as usize;
+                            s0 = 1;
+                            if 1 + pad <= payload.len() {
+                                e0 = payload.len() - pad;
+                            }
+                        }
+                        if flags & 0x20 != 0 && e0 >= s0 + 5 {
+                            s0 += 5;
+                        }
+                        (s0, e0)
+                    } else {
+                        (0, payload.len())
+                    };
                     if let Some(s) = self.streams.get_mut(&stream) {
-                        s.hdr_block.extend_from_slice(&payload);
+                        if hs <= he {
+                            s.hdr_block.extend_from_slice(&payload[hs..he]);
+                        }
                     }
                     if flags & 0x4 != 0 {
                         let blk = self
@@ -548,8 +625,22 @@ impl Conn {
                         h2_frame(&mut outbuf, 8, 0, 0, &(len as u32).to_be_bytes());
                         h2_frame(&mut outbuf, 8, 0, stream, &(len as u32).to_be_bytes());
                     }
+                    let (ds, de) = if flags & 0x8 != 0 {
+                        if payload.is_empty() {
+                            (0, 0)
+                        } else {
+                            let pad = payload[0] as usize;
+                            if 1 + pad <= payload.len() {
+                                (1, payload.len() - pad)
+                            } else {
+                                (0, 0)
+                            }
+                        }
+                    } else {
+                        (0, payload.len())
+                    };
                     if let Some(s) = self.streams.get_mut(&stream) {
-                        s.resp_body.extend_from_slice(&payload);
+                        s.resp_body.extend_from_slice(&payload[ds..de]);
                         if flags & 0x1 != 0 {
                             s.done = true;
                         }
